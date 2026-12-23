@@ -13,6 +13,7 @@
 #import <os/proc.h>
 #import <pthread.h>
 #import <math.h>
+#import <stdarg.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 
@@ -51,6 +52,53 @@ static inline void VSDispatchAfterMS(int64_t delayMs, dispatch_block_t block) {
 static BOOL VSTry(void (^block)(void)) {
     @try { block(); return YES; }
     @catch (NSException *__unused e) { return NO; }
+}
+
+// ---------------------------------------------------------------------------
+// Log chẩn đoán: ghi ra Documents/VideoStarTool_log.txt (tự xoay vòng ở 512KB)
+// ---------------------------------------------------------------------------
+static NSString *VSLogFilePath(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return [docs stringByAppendingPathComponent:@"VideoStarTool_log.txt"];
+}
+
+static dispatch_queue_t VSLogQueue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("vstool.log", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+
+static void VSAppLog(NSString *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    if (!msg.length) return;
+    dispatch_async(VSLogQueue(), ^{
+        @autoreleasepool {
+            static NSDateFormatter *logDateFmt = nil;
+            static dispatch_once_t onceFmt;
+            dispatch_once(&onceFmt, ^{
+                logDateFmt = [NSDateFormatter new];
+                logDateFmt.dateFormat = @"HH:mm:ss.SSS";
+            });
+            NSString *path = VSLogFilePath();
+            if (!path.length) return;
+            NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+            if ([attrs[NSFileSize] unsignedLongLongValue] > 512ULL * 1024ULL) {
+                [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+            }
+            NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [logDateFmt stringFromDate:[NSDate date]], msg];
+            NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+            if (!data.length) return;
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (!fh) { [data writeToFile:path atomically:YES]; return; }
+            @try { [fh seekToEndOfFile]; [fh writeData:data]; }
+            @catch (NSException *__unused e) {}
+            [fh closeFile];
+        }
+    });
 }
 
 static CFAbsoluteTime g_memoryWarningAt = 0;
@@ -295,6 +343,9 @@ static BOOL g_suppressLayerActionMenu = NO;
 static BOOL g_createInProgress = NO;
 static BOOL g_dismissLayerMenu = NO;
 static BOOL g_vsaAutomating = NO;
+// Chỉ TRUE khi tool đang chạy một tác vụ của chính nó. Khi idle, mọi hook phải
+// im lặng và gọi nguyên bản, để nhập QR/ảnh bằng tay không bị can thiệp.
+static BOOL g_toolTaskActive = NO;
 static id g_cachedPickResponse = nil;
 static NSNumber *g_cachedClipIndex = nil;
 static BOOL g_captureMediaResponse = NO;
@@ -395,6 +446,7 @@ static inline void VSSetQRDelegateSafely(id qrManager, id delegate) {
     if (!qrManager) return;
     SEL sel = @selector(setDelegate:);
     if (![qrManager respondsToSelector:sel]) return;
+    VSAppLog(@"QR delegate -> %@", delegate ? NSStringFromClass([delegate class]) : @"(nil)");
     @try { ((void (*)(id, SEL, id))[qrManager methodForSelector:sel])(qrManager, sel, delegate); }
     @catch (NSException *__unused e) {}
 }
@@ -1041,6 +1093,7 @@ static VSPopupActionStatus VSResolvePopupsImmediately(id editorVC) {
 
         if (!matchedTitle) continue;
 
+        VSAppLog(@"popup AUTO title='%@' pick='%@'", [VSSafeValueForKey(popup, @"_title") description] ?: @"", matchedTitle);
         objc_setAssociatedObject(popup, kVSPopupHandledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if ([popup isKindOfClass:[UIView class]]) ((UIView *)popup).alpha = 0.0;
         UIView *dimView = VSSafeValueForKey(popup, @"dimView");
@@ -1418,6 +1471,7 @@ static void VSInstallCoreHooksOnce(void) {
 
         VSRobustSwizzleMethod(@"QRCodeManager", @selector(selectedCode:withImageData:), ^(id selfInstance, id code, id imageData) {
             VSPersistQRCodeRecord(imageData, code);
+            VSAppLog(@"selectedCode code=%@ img=%@", VSCheapDescription(code), imageData ? NSStringFromClass([imageData class]) : @"(nil)");
             if (g_origSelectedCodeWithImageData)
                 ((void (*)(id, SEL, id, id))g_origSelectedCodeWithImageData)(selfInstance, @selector(selectedCode:withImageData:), code, imageData);
         }, &g_origSelectedCodeWithImageData);
@@ -1426,12 +1480,24 @@ static void VSInstallCoreHooksOnce(void) {
         SEL selReadQR = NSSelectorFromString(@"readQRCode:");
         VSRobustSwizzleMethod(@"QRCodeManager", selReadQR, ^id(id selfInstance, id arg0) {
             id origRes = g_origReadQRCode ? ((id (*)(id, SEL, id))g_origReadQRCode)(selfInstance, selReadQR, arg0) : nil;
-            if ([origRes isKindOfClass:[NSString class]] && [(NSString *)origRes length] > 0) return origRes;
+            // Idle: không can thiệp, trả nguyên kết quả của app
+            if (!g_toolTaskActive) return origRes;
+            if ([origRes isKindOfClass:[NSString class]] && [(NSString *)origRes length] > 0) {
+                VSAppLog(@"readQRCode orig=%@", VSCheapDescription(origRes));
+                return origRes;
+            }
+            // Bản gốc trả về kiểu khác (không phải NSString) thì tuyệt đối không đổi kiểu trả về,
+            // nếu không Video Star sẽ nhận sai dữ liệu preset.
+            if (origRes && ![origRes isKindOfClass:[NSString class]]) {
+                VSAppLog(@"readQRCode orig-type=%@ -> passthrough", NSStringFromClass([origRes class]));
+                return origRes;
+            }
             UIImage *img = nil;
             if ([arg0 isKindOfClass:[UIImage class]]) img = (UIImage *)arg0;
             else if ([arg0 isKindOfClass:[NSData class]]) img = [UIImage imageWithData:(NSData *)arg0];
             else if ([arg0 isKindOfClass:[CIImage class]]) img = [UIImage imageWithCIImage:(CIImage *)arg0];
             NSString *decoded = img ? VSDecodeQRRobust(img) : nil;
+            VSAppLog(@"readQRCode orig=%@ robust=%@", VSCheapDescription(origRes), decoded ?: @"(nil)");
             return decoded.length ? decoded : origRes;
         }, &g_origReadQRCode);
 
@@ -1442,15 +1508,27 @@ static void VSInstallCoreHooksOnce(void) {
         }, &g_origPickedResponse);
 
         VSRobustSwizzleMethod(@"MultiLayerWizEffectVC", @selector(importNewPreset:keyFrameAction:qrDurationInFrames:), ^(id selfInstance, id preset, id action, NSInteger frames) {
-            g_hookedPresetLayerMap = [NSMutableDictionary dictionary];
-            g_lastOriginalPresetLayersMessage = nil;
+            if (g_toolTaskActive) {
+                g_hookedPresetLayerMap = [NSMutableDictionary dictionary];
+                g_lastOriginalPresetLayersMessage = nil;
+            }
             if (g_origImportNewPreset)
                 ((void (*)(id, SEL, id, id, NSInteger))g_origImportNewPreset)(selfInstance, @selector(importNewPreset:keyFrameAction:qrDurationInFrames:), preset, action, frames);
-            g_presetImportEventCounter++;
+            if (g_toolTaskActive) {
+                g_presetImportEventCounter++;
+                VSAppLog(@"importNewPreset event=%lu", (unsigned long)g_presetImportEventCounter);
+            }
         }, &g_origImportNewPreset);
 
         SEL setupPresetSel = NSSelectorFromString(@"setupPresetLayerNum:layerPreset:textStyle:zapSettings:gifSettings:overlaySettings:layerType:placeHolder:");
         VSRobustSwizzleMethod(@"MultiLayerWizEffectVC", setupPresetSel, ^id(id selfInstance, NSUInteger layerNum, id layerPreset, id textStyle, id zapSettings, id gifSettings, id overlaySettings, int layerType, id placeHolder) {
+            if (!g_toolTaskActive) {
+                if (g_origSetupPresetLayerNum) {
+                    return ((id (*)(id, SEL, NSUInteger, id, id, id, id, id, int, id))g_origSetupPresetLayerNum)(
+                        selfInstance, setupPresetSel, layerNum, layerPreset, textStyle, zapSettings, gifSettings, overlaySettings, layerType, placeHolder);
+                }
+                return nil;
+            }
             if (!g_hookedPresetLayerMap) g_hookedPresetLayerMap = [NSMutableDictionary dictionary];
             NSMutableDictionary *info = g_hookedPresetLayerMap[@(layerNum)] ?: [NSMutableDictionary dictionary];
             info[@"layerType"] = @(layerType);
@@ -1524,6 +1602,12 @@ static void VSInstallCoreHooksOnce(void) {
 
         SEL setup3DSel = NSSelectorFromString(@"setupAsset3DAtPath:layerNum:");
         VSRobustSwizzleMethod(@"MultiLayerEngine", setup3DSel, ^id(id selfInstance, id pathArg, NSUInteger layerNum) {
+            if (!g_toolTaskActive) {
+                if (g_origSetupAsset3DAtPath) {
+                    return ((id (*)(id, SEL, id, NSUInteger))g_origSetupAsset3DAtPath)(selfInstance, setup3DSel, pathArg, layerNum);
+                }
+                return nil;
+            }
             if (!g_hookedPresetLayerMap) g_hookedPresetLayerMap = [NSMutableDictionary dictionary];
             NSMutableDictionary *info = g_hookedPresetLayerMap[@(layerNum)] ?: [NSMutableDictionary dictionary];
             info[@"has3DAsset"] = @YES;
@@ -1536,6 +1620,10 @@ static void VSInstallCoreHooksOnce(void) {
 
         SEL doTheShowSel = NSSelectorFromString(@"doTheShow");
         VSRobustSwizzleMethod(@"CustomPopup", doTheShowSel, ^(id selfPopup) {
+            if (!g_toolTaskActive) {
+                if (g_origCustomPopupDoTheShow) ((void (*)(id, SEL))g_origCustomPopupDoTheShow)(selfPopup, doTheShowSel);
+                return;
+            }
             NSString *pTitle = [VSSafeValueForKey(selfPopup, @"_title") description] ?: @"";
             NSString *pMsg = [VSSafeValueForKey(selfPopup, @"_message") description];
             if (!pMsg.length) {
@@ -1574,7 +1662,7 @@ static void VSInstallCoreHooksOnce(void) {
                 : selfPopup;
             NSString *tStr = [title isKindOfClass:[NSString class]] ? (NSString *)title : @"";
             NSString *mStr = [attrMsg isKindOfClass:[NSAttributedString class]] ? ((NSAttributedString *)attrMsg).string : @"";
-            if (mStr.length && (VSContains(tStr, @"Các lớp Cài đặt sẵn") || VSContains(tStr, @"Original Preset Layers") ||
+            if (g_toolTaskActive && mStr.length && (VSContains(tStr, @"Các lớp Cài đặt sẵn") || VSContains(tStr, @"Original Preset Layers") ||
                                 VSContains(tStr, VSLocalizedString(@"Original Preset Layers")) ||
                                 ([mStr rangeOfString:@"1."].location != NSNotFound && (VSContains(mStr, @"Lớp ") || VSContains(mStr, @"Layer"))))) {
                 g_lastOriginalPresetLayersMessage = [mStr copy];
@@ -1589,7 +1677,7 @@ static void VSInstallCoreHooksOnce(void) {
                 : selfPopup;
             NSString *tStr = [title isKindOfClass:[NSString class]] ? (NSString *)title : @"";
             NSString *mStr = [msg isKindOfClass:[NSString class]] ? (NSString *)msg : @"";
-            if (mStr.length && (VSContains(tStr, @"Các lớp Cài đặt sẵn") || VSContains(tStr, @"Original Preset Layers") ||
+            if (g_toolTaskActive && mStr.length && (VSContains(tStr, @"Các lớp Cài đặt sẵn") || VSContains(tStr, @"Original Preset Layers") ||
                                 VSContains(tStr, VSLocalizedString(@"Original Preset Layers")) ||
                                 ([mStr rangeOfString:@"1."].location != NSNotFound && (VSContains(mStr, @"Lớp ") || VSContains(mStr, @"Layer"))))) {
                 g_lastOriginalPresetLayersMessage = [mStr copy];
@@ -1598,21 +1686,22 @@ static void VSInstallCoreHooksOnce(void) {
         }, &g_origCustomPopupInitMsg);
 
         VSRobustSwizzleMethod(@"MultiLayerWizEffectVC", @selector(selectedClipIndex:), ^(id selfInstance, NSUInteger clipIndex) {
-            if (g_captureMediaResponse) g_cachedClipIndex = @(clipIndex);
+            if (g_toolTaskActive && g_captureMediaResponse) g_cachedClipIndex = @(clipIndex);
             if (g_origSelectedClipIndex)
                 ((void (*)(id, SEL, NSUInteger))g_origSelectedClipIndex)(selfInstance, @selector(selectedClipIndex:), clipIndex);
-            VSNotifyLayerAdded(selfInstance);
+            if (g_toolTaskActive) VSNotifyLayerAdded(selfInstance);
         }, &g_origSelectedClipIndex);
 
         VSRobustSwizzleMethod(@"MultiLayerWizEffectVC", @selector(importOldPreset:), ^(id selfInstance, id preset) {
             if (g_origImportOldPreset)
                 ((void (*)(id, SEL, id))g_origImportOldPreset)(selfInstance, @selector(importOldPreset:), preset);
-            g_presetImportEventCounter++;
+            if (g_toolTaskActive) g_presetImportEventCounter++;
         }, &g_origImportOldPreset);
 
         VSRobustSwizzleMethod(@"CustomPopup", @selector(didMoveToWindow), ^(id selfInstance) {
             if (g_origCustomPopupDidMove)
                 ((void (*)(id, SEL))g_origCustomPopupDidMove)(selfInstance, @selector(didMoveToWindow));
+            if (!g_toolTaskActive) return;
             if (![selfInstance isKindOfClass:[UIView class]] || !((UIView *)selfInstance).window) return;
             [g_activePopupsTable addObject:selfInstance];
             if (g_autoConfirmPopups || g_vsaAutomating) {
@@ -1649,25 +1738,25 @@ static void VSInstallCoreHooksOnce(void) {
         VSRobustSwizzleMethod(@"MultiLayerWizEffectVC", @selector(confirmAddingLayer:object:object2:object3:isAbleToShowTheLayerActionMenu:), ^(id selfInstance, SEL makeSel, id o1, id o2, id o3, BOOL able) {
             if (g_origConfirmAdd5)
                 ((void (*)(id, SEL, SEL, id, id, id, BOOL))g_origConfirmAdd5)(selfInstance, @selector(confirmAddingLayer:object:object2:object3:isAbleToShowTheLayerActionMenu:), makeSel, o1, o2, o3, able);
-            VSNotifyLayerAdded(selfInstance);
+            if (g_toolTaskActive) VSNotifyLayerAdded(selfInstance);
         }, &g_origConfirmAdd5);
 
         VSRobustSwizzleMethod(@"MultiLayerWizEffectVC", @selector(confirmAddingLayer:object:object2:object3:), ^(id selfInstance, SEL makeSel, id o1, id o2, id o3) {
             if (g_origConfirmAdd4)
                 ((void (*)(id, SEL, SEL, id, id, id))g_origConfirmAdd4)(selfInstance, @selector(confirmAddingLayer:object:object2:object3:), makeSel, o1, o2, o3);
-            VSNotifyLayerAdded(selfInstance);
+            if (g_toolTaskActive) VSNotifyLayerAdded(selfInstance);
         }, &g_origConfirmAdd4);
 
         VSRobustSwizzleMethod(@"MultiLayerWizEffectVC", NSSelectorFromString(@"confirmAddingLayer:object:object2:object3:removeOverlayBlending:"), ^(id selfInstance, SEL makeSel, id o1, id o2, id o3, BOOL removeBlend) {
             if (g_origConfirmAdd5Blend)
                 ((void (*)(id, SEL, SEL, id, id, id, BOOL))g_origConfirmAdd5Blend)(selfInstance, NSSelectorFromString(@"confirmAddingLayer:object:object2:object3:removeOverlayBlending:"), makeSel, o1, o2, o3, removeBlend);
-            VSNotifyLayerAdded(selfInstance);
+            if (g_toolTaskActive) VSNotifyLayerAdded(selfInstance);
         }, &g_origConfirmAdd5Blend);
 
         VSRobustSwizzleMethod(@"MultiLayerWizEffectVC", NSSelectorFromString(@"confirmAddingLayer:object:object2:object3:isAbleToShowTheLayerActionMenu:removeOverlayBlending:"), ^(id selfInstance, SEL makeSel, id o1, id o2, id o3, BOOL able, BOOL removeBlend) {
             if (g_origConfirmAdd6)
                 ((void (*)(id, SEL, SEL, id, id, id, BOOL, BOOL))g_origConfirmAdd6)(selfInstance, NSSelectorFromString(@"confirmAddingLayer:object:object2:object3:isAbleToShowTheLayerActionMenu:removeOverlayBlending:"), makeSel, o1, o2, o3, able, removeBlend);
-            VSNotifyLayerAdded(selfInstance);
+            if (g_toolTaskActive) VSNotifyLayerAdded(selfInstance);
         }, &g_origConfirmAdd6);
 
         VSRobustSwizzleMethod(@"VideoReviewEditVC", NSSelectorFromString(@"shouldShowSplitPreview"), ^BOOL(id selfInstance) {
@@ -16125,6 +16214,7 @@ static NSString *VSSummarizeStepLayerSources(NSDictionary *step) {
         });
         dispatch_resume(g_watchdogTimer);
     }
+    g_toolTaskActive = YES;
     g_autoConfirmPopups = NO;
     g_suppressLayerActionMenu = NO;
     g_dismissLayerMenu = YES;
@@ -16153,6 +16243,7 @@ static NSString *VSSummarizeStepLayerSources(NSDictionary *step) {
 - (void)terminateCurrentTaskQuietly {
     VSStopWatchdogGuard();
     g_beatSplitActive = NO;
+    g_toolTaskActive = NO;
     g_runIdentifier++;
     g_autoConfirmPopups = NO;
     g_suppressLayerActionMenu = NO;
@@ -19038,6 +19129,7 @@ static NSArray<NSArray<NSString *> *> *VSPackSceneCodeGroups(NSDictionary *pack)
         VSDispatchAfterMS(80, ^{
             if (runId != g_runIdentifier) return;
             // Dừng ở từng code để người dùng tự nhập ảnh/OVL/chữ/3D rồi tool ghi lại
+            g_toolTaskActive = NO; // lúc người dùng nhập tay, hook phải im lặng
             g_dismissLayerMenu = NO;
             [s updateStatusHUD:[NSString stringWithFormat:@"Đoạn %lu: nhập nội dung rồi bấm Ghi", (unsigned long)segNum]];
             [s displayBottomActionBarWithTitle:[NSString stringWithFormat:@"Đoạn %lu (%lu/%lu)", (unsigned long)segNum, (unsigned long)(idx + 1), (unsigned long)presets.count]
@@ -19046,6 +19138,7 @@ static NSArray<NSArray<NSString *> *> *VSPackSceneCodeGroups(NSDictionary *pack)
                                     onConfirm:^{
                                         VSTool *st = wSelf;
                                         if (!st || runId != g_runIdentifier) return;
+                                        g_toolTaskActive = YES;
                                         g_dismissLayerMenu = YES;
                                         [st recordLiveEditorContentIntoPack:packId codeNum:segNum editor:editor];
                                         finishThisCode();
@@ -21545,6 +21638,10 @@ static void VSBootstrapAutomation(void) {
     VSRunOnMain(^{
         // Chỉ cài hook khi thật sự đang chạy trong Video Star
         if (!NSClassFromString(@"MultiLayerWizEffectVC")) return;
+        static dispatch_once_t onceBootLog;
+        dispatch_once(&onceBootLog, ^{
+            VSAppLog(@"bootstrap in Video Star, offline=%d", VSOfflineModeEnabled());
+        });
         VSInstallCoreHooksOnce();
         static dispatch_once_t onceMemWarn;
         dispatch_once(&onceMemWarn, ^{
