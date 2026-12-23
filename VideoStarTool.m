@@ -13438,7 +13438,6 @@ static AVMutableVideoComposition *VSBuildCanvasFitComposition(AVAsset *asset, CG
     comp.renderSize = renderSize;
     CMTime fd = track.minFrameDuration;
     comp.frameDuration = (CMTIME_IS_NUMERIC(fd) && CMTimeGetSeconds(fd) > 0.001) ? fd : CMTimeMake(1, 30);
-    comp.backgroundColor = UIColor.clearColor.CGColor;
 
     AVMutableVideoCompositionInstruction *instr = [AVMutableVideoCompositionInstruction videoCompositionInstruction];
     instr.timeRange = CMTimeRangeMake(kCMTimeZero, asset.duration);
