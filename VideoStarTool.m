@@ -83,20 +83,44 @@ static void VSAppLog(NSString *fmt, ...) {
                 logDateFmt = [NSDateFormatter new];
                 logDateFmt.dateFormat = @"HH:mm:ss.SSS";
             });
-            NSString *path = VSLogFilePath();
-            if (!path.length) return;
-            NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
-            if ([attrs[NSFileSize] unsignedLongLongValue] > 512ULL * 1024ULL) {
-                [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+            static NSString *logPath = nil;
+            static NSFileHandle *logFH = nil;
+            static unsigned long long logSize = 0;
+            if (!logPath) {
+                logPath = VSLogFilePath();
+                if (!logPath.length) return;
             }
             NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [logDateFmt stringFromDate:[NSDate date]], msg];
             NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
             if (!data.length) return;
-            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-            if (!fh) { [data writeToFile:path atomically:YES]; return; }
-            @try { [fh seekToEndOfFile]; [fh writeData:data]; }
-            @catch (NSException *__unused e) {}
-            [fh closeFile];
+            NSString *path = logPath;
+            const unsigned long long maxBytes = 512ULL * 1024ULL;
+            if (!logFH) {
+                NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+                logSize = [attrs[NSFileSize] unsignedLongLongValue];
+                if (logSize > maxBytes) {
+                    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+                    logSize = 0;
+                }
+                if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
+                    [NSFileManager.defaultManager createFileAtPath:path contents:nil attributes:nil];
+                }
+                logFH = [NSFileHandle fileHandleForWritingAtPath:path];
+                if (logFH) {
+                    @try { [logFH seekToEndOfFile]; }
+                    @catch (NSException *__unused e) { [logFH closeFile]; logFH = nil; }
+                }
+            }
+            if (logSize + data.length > maxBytes) {
+                if (logFH) { [logFH closeFile]; logFH = nil; }
+                [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+                [data writeToFile:path atomically:YES];
+                logSize = data.length;
+                return;
+            }
+            if (!logFH) { [data writeToFile:path atomically:YES]; logSize += data.length; return; }
+            @try { [logFH writeData:data]; logSize += data.length; }
+            @catch (NSException *__unused e) { [logFH closeFile]; logFH = nil; logSize = 0; }
         }
     });
 }
@@ -124,7 +148,6 @@ static BOOL VSDelayModeEnabled(void) {
 
 static void VSSetDelayModeEnabled(BOOL enable) {
     [NSUserDefaults.standardUserDefaults setBool:enable forKey:kVSDelayModeKey];
-    [NSUserDefaults.standardUserDefaults synchronize];
 }
 
 static inline int64_t VSDelayMS(int64_t fastMs, int64_t safeMs) {
@@ -139,7 +162,6 @@ static BOOL VSOfflineModeEnabled(void) {
 
 static void VSSetOfflineModeEnabled(BOOL enable) {
     [NSUserDefaults.standardUserDefaults setBool:enable forKey:kVSOfflineModeKey];
-    [NSUserDefaults.standardUserDefaults synchronize];
 }
 
 static dispatch_queue_t VSWorkQueue(void) {
@@ -9708,10 +9730,48 @@ static NSURL *VSMenuBackgroundVideoURL(void) {
             _playerLayer.frame = self.bounds;
             _playerLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
             [self.layer addSublayer:_playerLayer];
-            [_player play];
+            NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+            [nc addObserver:self selector:@selector(vs_appWillBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+            [nc addObserver:self selector:@selector(vs_appWillForeground:) name:UIApplicationWillEnterForegroundNotification object:nil];
+            [self vs_startPlaybackIfNeeded];
         });
     }
     return self;
+}
+
+- (void)vs_startPlaybackIfNeeded {
+    if (!_player || self.window == nil) return;
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
+    if (_player.timeControlStatus != AVPlayerTimeControlStatusPlaying) [_player play];
+}
+
+- (void)vs_pausePlayback {
+    [_player pause];
+}
+
+- (void)vs_appWillBackground:(NSNotification *__unused note) {
+    [self vs_pausePlayback];
+}
+
+- (void)vs_appWillForeground:(NSNotification *__unused note) {
+    [self vs_startPlaybackIfNeeded];
+}
+
+- (void)vs_teardownPlayback {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_player pause];
+    [_looper disableLooping];
+    _looper = nil;
+    _playerLayer.player = nil;
+    [_playerLayer removeFromSuperlayer];
+    _playerLayer = nil;
+    _player = nil;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self vs_startPlaybackIfNeeded];
+    else [self vs_pausePlayback];
 }
 
 - (void)layoutSubviews {
@@ -9721,12 +9781,11 @@ static NSURL *VSMenuBackgroundVideoURL(void) {
 
 - (void)willMoveToSuperview:(UIView *)newSuperview {
     [super willMoveToSuperview:newSuperview];
-    if (!newSuperview) {
-        [_player pause];
-        [_looper disableLooping];
-        _looper = nil;
-        _player = nil;
-    }
+    if (!newSuperview) [self vs_teardownPlayback];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 @end
@@ -9747,6 +9806,7 @@ static CAGradientLayer *VSMakePlumGradient(CGRect frame, CGFloat corner) {
 
 static void VSApplyLiquidGlassToCard(UIView *card, CGFloat corner) {
     if (!card) return;
+    if ([card viewWithTag:98413]) return; // đã apply rồi, tránh chồng blur/gradient/sheen
     card.backgroundColor = UIColor.clearColor;
     card.layer.cornerRadius = corner;
     card.layer.borderWidth = 1.15;
@@ -9764,6 +9824,7 @@ static void VSApplyLiquidGlassToCard(UIView *card, CGFloat corner) {
     blur.layer.cornerRadius = corner;
     blur.clipsToBounds = YES;
     blur.userInteractionEnabled = NO;
+    blur.tag = 98413;
     [card insertSubview:blur atIndex:0];
 
     [card.layer insertSublayer:VSMakePlumGradient(card.bounds, corner) atIndex:1];
@@ -10358,6 +10419,8 @@ static UIButton *VSToolCreatePillButton(NSString *title, CGRect frame, BOOL prim
 
 @implementation VSToolAlertView {
     UIView *_card;
+    BOOL _dismissing;
+    BOOL _dismissed;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame title:(NSString *)title message:(NSString *)message iconText:(NSString *)iconText buttonTitle:(NSString *)buttonTitle {
@@ -10440,6 +10503,8 @@ static UIButton *VSToolCreatePillButton(NSString *title, CGRect frame, BOOL prim
 }
 
 - (void)showAnimated {
+    _dismissing = NO;
+    _dismissed = NO;
     self.alpha = 0.0;
     _card.transform = CGAffineTransformMakeScale(0.90, 0.90);
     [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.4
@@ -10447,15 +10512,31 @@ static UIButton *VSToolCreatePillButton(NSString *title, CGRect frame, BOOL prim
         self.alpha = 1.0;
         self->_card.transform = CGAffineTransformIdentity;
     } completion:nil];
+
+    // Mọi thông báo tự tắt sau tối đa 5 giây (4600ms + 180ms animation = 4.78s, chừa biên an toàn), không phụ thuộc chế độ Offline.
+    __weak VSToolAlertView *wAlert = self;
+    VSDispatchAfterMS(4600, ^{
+        [wAlert dismissAnimated];
+    });
 }
 
 - (void)dismissAnimated {
+    if (_dismissing || _dismissed) return;
+    if (self.superview == nil) { _dismissed = YES; return; }
+    _dismissing = YES;
     [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
         self.alpha = 0.0;
         self->_card.transform = CGAffineTransformMakeScale(0.94, 0.94);
     } completion:^(BOOL __unused finished) {
+        self->_dismissing = NO;
+        self->_dismissed = YES;
         [self removeFromSuperview];
     }];
+}
+
+- (void)willMoveToSuperview:(UIView *)newSuperview {
+    [super willMoveToSuperview:newSuperview];
+    if (!newSuperview) _dismissed = YES;
 }
 
 @end
@@ -12363,6 +12444,19 @@ static NSMutableDictionary<NSString *, id> *VSQRPresetMemCache(void) {
     return mem;
 }
 
+// Giới hạn số preset giữ trong RAM để quét nhiều code không phình bộ nhớ; bản trên đĩa vẫn là nguồn chính.
+static void VSQRPresetMemCacheStore(NSString *key, id obj) {
+    if (!key.length || !obj) return;
+    NSMutableDictionary<NSString *, id> *mem = VSQRPresetMemCache();
+    @synchronized (mem) {
+        if (!mem[key] && mem.count >= 48) {
+            NSString *victim = mem.allKeys.firstObject;
+            if (victim) [mem removeObjectForKey:victim];
+        }
+        mem[key] = obj;
+    }
+}
+
 static NSString *VSNormalizeQRCodeToken(NSString *raw) {
     if (![raw isKindOfClass:[NSString class]]) return nil;
     NSString *s = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -12395,10 +12489,14 @@ static BOOL VSQRCodeMatchesExpected(NSString *returnedCode, NSString *expectedCo
 }
 
 static NSString *VSQRPresetCacheDir(void) {
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
-    // Đổi sang qr_preset_cache_v2 để tự động bỏ qua mọi cache cũ từng bị ghi nhầm code
-    NSString *dir = [[docs stringByAppendingPathComponent:@"VideoStarTool_Packs"] stringByAppendingPathComponent:@"qr_preset_cache_v2"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    static NSString *dir = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+        // Đổi sang qr_preset_cache_v2 để tự động bỏ qua mọi cache cũ từng bị ghi nhầm code
+        dir = [[docs stringByAppendingPathComponent:@"VideoStarTool_Packs"] stringByAppendingPathComponent:@"qr_preset_cache_v2"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    });
     return dir;
 }
 
@@ -12412,9 +12510,7 @@ static NSString *VSSafeCacheKeyForCode(NSString *code) {
 static void VSSaveCachedPresetForCode(id preset, NSString *code) {
     NSString *key = VSSafeCacheKeyForCode(code);
     if (!key.length || !preset) return;
-    @synchronized (VSQRPresetMemCache()) {
-        VSQRPresetMemCache()[key] = preset;
-    }
+    VSQRPresetMemCacheStore(key, preset);
     NSString *dir = VSQRPresetCacheDir();
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dataPath = [dir stringByAppendingPathComponent:[key stringByAppendingString:@".vsdata"]];
@@ -12469,7 +12565,7 @@ static id VSLoadCachedPresetForCode(NSString *code) {
     if ([fm fileExistsAtPath:dataPath]) {
         NSData *d = [NSData dataWithContentsOfFile:dataPath];
         if (d.length) {
-            @synchronized (VSQRPresetMemCache()) { VSQRPresetMemCache()[key] = d; }
+            VSQRPresetMemCacheStore(key, d);
             return d;
         }
     }
@@ -12479,7 +12575,7 @@ static id VSLoadCachedPresetForCode(NSString *code) {
         if (d.length) {
             id obj = [NSPropertyListSerialization propertyListWithData:d options:NSPropertyListImmutable format:NULL error:nil];
             if (obj) {
-                @synchronized (VSQRPresetMemCache()) { VSQRPresetMemCache()[key] = obj; }
+                VSQRPresetMemCacheStore(key, obj);
                 return obj;
             }
         }
@@ -12496,7 +12592,7 @@ static id VSLoadCachedPresetForCode(NSString *code) {
 #pragma clang diagnostic pop
             } @catch (NSException *__unused e) { obj = nil; }
             if (obj) {
-                @synchronized (VSQRPresetMemCache()) { VSQRPresetMemCache()[key] = obj; }
+                VSQRPresetMemCacheStore(key, obj);
                 return obj;
             }
         }
@@ -13084,6 +13180,33 @@ static NSData *VSTinyPlaceholderPNGData(void) {
     return png;
 }
 
+// Xoá nội dung các lớp trong editor để code tiếp theo bắt đầu "new", không chồng đè.
+static void VSClearEditorLayers(id editor) {
+    if (!editor) return;
+    id engine = VSEngineFrom(editor);
+    SEL removeSel = NSSelectorFromString(@"removeContentOnLayerNum:redraw:");
+    SEL resetSel = NSSelectorFromString(@"resetLayer:");
+    BOOL canRemove = [editor respondsToSelector:removeSel];
+    BOOL canReset = [engine respondsToSelector:resetSel];
+    if (!canRemove && !canReset) return;
+    for (NSUInteger li = 0; li < VS_MAX_LAYERS; li++) {
+        @autoreleasepool {
+            if (engine && [engine respondsToSelector:@selector(layerAtLayerNum:)]) {
+                id layer = [engine layerAtLayerNum:li];
+                if (!layer) continue;
+            }
+            VSTry(^{
+                if (canRemove) {
+                    ((void (*)(id, SEL, NSUInteger, BOOL))objc_msgSend)(editor, removeSel, li, NO);
+                } else {
+                    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(engine, resetSel, li);
+                }
+            });
+        }
+    }
+    VSRefreshLayerButtonsUI(editor);
+}
+
 // Ép engine vẽ lại sau khi nhập ảnh quá nhanh: ảnh mới đôi khi chưa lên texture
 // nên lớp hiển thị màu đơn sắc cho tới khi kéo timeline. Kick trễ và gộp lại chỉ 1 lần.
 static NSUInteger g_layerRenderKickToken = 0;
@@ -13331,21 +13454,33 @@ static BOOL VSSet3DModelOnLayer(id editor, id engine, NSUInteger layerIdx, NSStr
 }
 
 static NSString *VSPacksRootDir(void) {
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *dir = [docs stringByAppendingPathComponent:@"VideoStarTool_Packs"];
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    static NSString *dir = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        dir = [docs stringByAppendingPathComponent:@"VideoStarTool_Packs"];
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    });
     return dir;
 }
 
 static NSString *VSPacksOVLDir(void) {
-    NSString *dir = [VSPacksRootDir() stringByAppendingPathComponent:@"ovls"];
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    static NSString *dir = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dir = [VSPacksRootDir() stringByAppendingPathComponent:@"ovls"];
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    });
     return dir;
 }
 
 static NSString *VSPacksQRThumbDir(void) {
-    NSString *dir = [VSPacksRootDir() stringByAppendingPathComponent:@"qr_thumbs"];
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    static NSString *dir = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dir = [VSPacksRootDir() stringByAppendingPathComponent:@"qr_thumbs"];
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    });
     return dir;
 }
 
@@ -13376,8 +13511,13 @@ static UIImage *VSLoadOrGenerateQRThumbImage(NSString *codeStr) {
     if (!ci) return nil;
     CGAffineTransform tr = CGAffineTransformMakeScale(8.0, 8.0);
     CIImage *scaled = [ci imageByApplyingTransform:tr];
-    CIContext *ctx = [CIContext contextWithOptions:nil];
-    CGImageRef cg = [ctx createCGImage:scaled fromRect:scaled.extent];
+    static CIContext *qrCtx = nil;
+    static dispatch_once_t onceCtx;
+    dispatch_once(&onceCtx, ^{
+        qrCtx = [CIContext contextWithOptions:nil];
+    });
+    if (!qrCtx) return nil;
+    CGImageRef cg = [qrCtx createCGImage:scaled fromRect:scaled.extent];
     if (!cg) return nil;
     UIImage *res = [UIImage imageWithCGImage:cg];
     CGImageRelease(cg);
@@ -15805,6 +15945,7 @@ static NSString *VSSummarizeStepLayerSources(NSDictionary *step) {
 - (void)displayBottomActionBarWithTitle:(NSString *)title message:(NSString *)msg confirmTitle:(NSString *)confirmTitle onConfirm:(void (^)(void))onConfirm onCancel:(void (^)(void))onCancel {
     [self dismissBottomActionBar];
     UIView *c = self.window.rootViewController.view;
+    if (!c) return;
     CGFloat w = MIN(c.bounds.size.width - 28.0, 440.0), h = 142.0;
     UIView *bar = [self buildCardContainerWithFrame:CGRectMake((c.bounds.size.width - w) / 2.0, c.bounds.size.height - c.safeAreaInsets.bottom - h - 68.0, w, h) title:title subtitle:msg];
     self.bottomBarConfirmBlock = onConfirm; self.bottomBarCancelBlock = onCancel;
@@ -16302,18 +16443,20 @@ static NSString *VSSummarizeStepLayerSources(NSDictionary *step) {
 }
 
 - (void)executeFeature2DisplayLastCode {
-    UIImage *img = VSReadLastPersistedQRCodeImage();
-    if (!img) { [self showNotificationAlert:@"Chưa có QR nào được lưu." title:@"Chưa có"]; return; }
-    NSString *decoded = VSDecodeQRCodeMessageFromImage(img);
-    if (!decoded) { [self showNotificationAlert:@"QR không hợp lệ." title:@"Lỗi"]; return; }
-    // Ảnh là nguồn đúng cho những gì hiển thị; nếu text lưu kèm khớp thì hiển thị text đó
-    NSString *shown = decoded;
     NSString *savedText = VSReadLastPersistedQRCodeText();
-    if (savedText.length && VSQRCodeMatchesExpected(savedText, decoded)) {
+    UIImage *img = VSReadLastPersistedQRCodeImage();
+    NSString *decoded = img ? VSDecodeQRCodeMessageFromImage(img) : nil;
+    NSString *shown = nil;
+    if (savedText.length && decoded.length && VSQRCodeMatchesExpected(savedText, decoded)) {
         shown = VSNormalizeQRCodeToken(savedText) ?: savedText;
-    } else {
+    } else if (decoded.length) {
         shown = VSNormalizeQRCodeToken(decoded) ?: decoded;
+    } else if (savedText.length) {
+        shown = VSNormalizeQRCodeToken(savedText) ?: savedText;
     }
+    if (!shown.length) { [self showNotificationAlert:@"Chưa có QR nào được lưu." title:@"Chưa có"]; return; }
+    // Ảnh lưu bị hỏng hoặc không giải mã được thì tự vẽ QR từ chính mã đã lưu
+    if (!img || !decoded.length) img = VSLoadOrGenerateQRThumbImage(shown);
     VSToolQRCodePreviewVC *vc = [VSToolQRCodePreviewVC new];
     vc.qrImage = img;
     vc.codeText = shown;
@@ -19097,6 +19240,8 @@ static NSArray<NSArray<NSString *> *> *VSPackSceneCodeGroups(NSDictionary *pack)
                            (unsigned long)segNum, (unsigned long)(idx + 1), (unsigned long)presets.count]];
 
     __weak VSTool *wSelf = self;
+    // Code mới phải bắt đầu sạch: xoá nội dung code trước còn sót trong editor
+    if (idx > 0) VSClearEditorLayers(editor);
     // Ưu tiên preset đã nằm trong cache để nạp nhanh hơn
     id presetToImport = VSLoadCachedPresetForCode(codes[idx]) ?: presets[idx];
     [self importPresetPayload:presetToImport codeIdentifier:codes[idx] intoEditor:editor runId:runId completion:^(NSString *__unused err) {
