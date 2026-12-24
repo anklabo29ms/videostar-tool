@@ -9749,11 +9749,13 @@ static NSURL *VSMenuBackgroundVideoURL(void) {
     [_player pause];
 }
 
-- (void)vs_appWillBackground:(NSNotification *__unused note) {
+- (void)vs_appWillBackground:(NSNotification *)note {
+    (void)note;
     [self vs_pausePlayback];
 }
 
-- (void)vs_appWillForeground:(NSNotification *__unused note) {
+- (void)vs_appWillForeground:(NSNotification *)note {
+    (void)note;
     [self vs_startPlaybackIfNeeded];
 }
 
